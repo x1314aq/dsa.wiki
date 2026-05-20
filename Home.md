@@ -28,7 +28,7 @@ WeightTransferEngineFactory._registry["nccl"] = lambda: HCCLWeightTransferEngine
 ```
 
 
-
+```plaintext
 -        if not self._weight_update_active:
 -            raise RuntimeError(
 -                "start_weight_update must be called before update_weights."
@@ -72,3 +72,4 @@ WeightTransferEngineFactory._registry["nccl"] = lambda: HCCLWeightTransferEngine
 +            with torch.device(self.device):
 +                finalize_layerwise_reload(model)
 +
+```
