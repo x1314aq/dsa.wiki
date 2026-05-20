@@ -16,4 +16,13 @@ print('annotation type:', type(f.annotation))
 print()
 print('__annotations__:', WeightTransferConfig.__annotations__)
 # __annotations__: {'backend': typing.Literal['nccl', 'ipc']}
+
+
+
+from vllm.distributed.weight_transfer.factory import WeightTransferEngineFactory
+from vllm_ascend.distributed.weight_transfer.hccl_engine import (
+    HCCLWeightTransferEngine,
+)
+
+WeightTransferEngineFactory._registry["nccl"] = lambda: HCCLWeightTransferEngine
 ```
