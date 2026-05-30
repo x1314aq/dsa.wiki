@@ -1,3 +1,4 @@
+```python
 #
 # Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
 # Copyright 2023 The vLLM team.
@@ -254,3 +255,4 @@ def test_hccl_weight_transfer_updates_server_weights():
     # least one prompt, proving the weights were actually transferred.
     assert all(text for text in outputs_after), "empty response after weight update"
     assert outputs_before != outputs_after, "weights were not updated via HCCL transfer"
+```
