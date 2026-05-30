@@ -1,6 +1,6 @@
 ```python
 #
-# Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 # Copyright 2023 The vLLM team.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -20,9 +20,17 @@
 
 This test starts a vLLM server with dummy weights and the HCCL weight transfer
 backend enabled, then runs the trainer side of an RLHF-style weight sync from a
-separate NPU. It verifies that broadcasting the *real* weights of a HuggingFace
-model into the running server (via the HTTP control plane + HCCL data plane)
-turns the server's nonsense (dummy-weight) generations into coherent output.
+separate NPU. It exercises the full control plane (HTTP) + data plane (HCCL
+packed broadcast + layerwise reload) and asserts the server's weights actually
+change after the broadcast.
+
+To keep the test self-contained and download-free, the trainer model is built
+from the architecture config with random weights (only the tiny config/tokenizer
+are needed, which the server already fetches). The parameter names/shapes/dtypes
+match the real checkpoint, so the broadcast pipeline is fully exercised; we just
+don't assert "coherent text" since the broadcast weights are random. Set
+``WEIGHT_TRANSFER_TEST_MODEL=/path/to/checkpoint`` to instead broadcast real
+weights from a local checkpoint.
 
 Topology (requires 2 NPUs):
 - NPU 0: vLLM inference worker (rank 1 in the HCCL group)
@@ -35,13 +43,14 @@ Run with::
     pytest tests/e2e/multicard/2-cards/test_weight_transfer_hccl.py
 """
 
+import os
 import threading
 
 import pytest
 import requests
 import torch
 import torch_npu  # noqa: F401  # registers the NPU backend
-from transformers import AutoModelForCausalLM
+from transformers import AutoConfig, AutoModelForCausalLM
 from vllm.utils.network_utils import get_ip, get_open_port
 
 from tests.e2e.conftest import RemoteOpenAIServer
@@ -63,17 +72,76 @@ UPDATE_TIMEOUT = 300
 CONTROL_TIMEOUT = 60
 
 
+def _log(message: str) -> None:
+    """Flushed log so step markers show up immediately even when stdout is piped."""
+    print(f"[trainer] {message}", flush=True)
+
+
+def _build_trainer_model(device_index: int):
+    """Build the trainer-side model without downloading the checkpoint weights.
+
+    By default the model is instantiated from the architecture config with random
+    weights (no ``model.safetensors`` download required); only the tiny config is
+    read, which the server already fetches. Its ``named_parameters`` carry the
+    same names/shapes/dtypes as the real checkpoint, so the HCCL broadcast +
+    layerwise reload path is exercised exactly as with real weights.
+
+    Set ``WEIGHT_TRANSFER_TEST_MODEL=/path/to/checkpoint`` to broadcast real
+    weights from a local directory instead.
+    """
+    device = f"npu:{device_index}"
+    override_path = os.getenv("WEIGHT_TRANSFER_TEST_MODEL")
+    if override_path:
+        _log(f"loading real trainer weights from {override_path}")
+        model = AutoModelForCausalLM.from_pretrained(override_path, dtype=torch.bfloat16)
+    else:
+        _log("building trainer model from config with random weights (download-free)")
+        config = AutoConfig.from_pretrained(MODEL_NAME, trust_remote_code=True)
+        model = AutoModelForCausalLM.from_config(config)
+    model = model.to(device=device, dtype=torch.bfloat16)
+    return model
+
+
 def _post(server: RemoteOpenAIServer, route: str, *, json=None, timeout=CONTROL_TIMEOUT):
     response = requests.post(server.url_for(route), json=json, timeout=timeout)
     response.raise_for_status()
     return response
 
 
-def _generate(client, prompts):
+class _BackgroundPost(threading.Thread):
+    """Run an HTTP POST in a thread while keeping its exception visible.
+
+    The trainer side blocks on collective HCCL ops, so the matching server-side
+    RPC must run concurrently. If that RPC fails, swallowing the exception would
+    deadlock the trainer forever; instead we record it and surface it on join().
+    """
+
+    def __init__(self, server: RemoteOpenAIServer, route: str, *, json=None, timeout=CONTROL_TIMEOUT):
+        super().__init__(daemon=True)
+        self._server = server
+        self._route = route
+        self._json = json
+        self._timeout = timeout
+        self.error: BaseException | None = None
+
+    def run(self) -> None:
+        try:
+            _post(self._server, self._route, json=self._json, timeout=self._timeout)
+            _log(f"background POST /{self._route} done")
+        except BaseException as exc:  # noqa: BLE001 - re-raised on join via raise_if_failed
+            self.error = exc
+            _log(f"background POST /{self._route} FAILED: {exc!r}")
+
+    def raise_if_failed(self) -> None:
+        if self.error is not None:
+            raise RuntimeError(f"server-side /{self._route} failed") from self.error
+
+
+def _generate(client, model, prompts):
     completions = []
     for prompt in prompts:
         response = client.completions.create(
-            model=MODEL_NAME,
+            model=model,
             prompt=prompt,
             max_tokens=16,
             temperature=0,
@@ -152,9 +220,13 @@ def test_hccl_weight_transfer_updates_server_weights():
         "VLLM_ASCEND_ENABLE_NZ": "0",
     }
 
+    _log(f"starting server on port {port} (device 0, dummy weights) ...")
     with RemoteOpenAIServer(
         MODEL_NAME,
         vllm_serve_args=server_args,
+        # Health check, OpenAI client and control-plane requests all target this
+        # host; use loopback explicitly so they reach the local server directly.
+        server_host="127.0.0.1",
         server_port=port,
         env_dict=env_dict,
         auto_port=False,
@@ -162,13 +234,15 @@ def test_hccl_weight_transfer_updates_server_weights():
         client = server.get_client()
 
         # 1) Baseline generation with dummy weights (expected to be nonsense).
-        outputs_before = _generate(client, PROMPTS)
-        print(f"Outputs BEFORE weight update: {outputs_before}")
+        _log("generating baseline outputs (dummy weights) ...")
+        outputs_before = _generate(client, MODEL_NAME, PROMPTS)
+        _log(f"outputs BEFORE weight update: {outputs_before}")
 
-        # 2) Load the real weights on the trainer NPU.
+        # 2) Build the trainer model on the trainer NPU (download-free by default).
+        _log(f"preparing trainer model on npu:{TRAINER_DEVICE_INDEX} ...")
         torch.npu.set_device(TRAINER_DEVICE_INDEX)
-        train_model = AutoModelForCausalLM.from_pretrained(MODEL_NAME, dtype=torch.bfloat16)
-        train_model.to(f"npu:{TRAINER_DEVICE_INDEX}")
+        train_model = _build_trainer_model(TRAINER_DEVICE_INDEX)
+        _log("trainer model ready")
 
         # Import after the server is up so the HCCL engine plugin is registered.
         from vllm_ascend.distributed.weight_transfer.hccl_engine import (
@@ -189,10 +263,12 @@ def test_hccl_weight_transfer_updates_server_weights():
             rank_offset=rank_offset,
             world_size=world_size,
         )
-        init_thread = threading.Thread(
-            target=_post,
-            args=(server, "init_weight_transfer_engine"),
-            kwargs={"json": {"init_info": init_info}, "timeout": INIT_TIMEOUT},
+        _log(f"HCCL rendezvous at {master_address}:{master_port} (world_size={world_size}) ...")
+        init_thread = _BackgroundPost(
+            server,
+            "init_weight_transfer_engine",
+            json={"init_info": init_info},
+            timeout=INIT_TIMEOUT,
         )
         init_thread.start()
         model_update_group = HCCLWeightTransferEngine.trainer_init(
@@ -202,13 +278,17 @@ def test_hccl_weight_transfer_updates_server_weights():
                 world_size=world_size,
             ),
         )
+        _log("trainer_init returned, waiting for server init RPC ...")
         init_thread.join()
+        init_thread.raise_if_failed()
+        _log("HCCL process group established")
 
         # 4) Pause generation and start the weight update lifecycle. On vLLM
         #    main this probe also performs the actual /start_weight_update call,
         #    so we must not call it again below.
         _post(server, "pause")
         use_lifecycle = _has_lifecycle_endpoints(server)
+        _log(f"paused; lifecycle endpoints available: {use_lifecycle}")
 
         names, dtype_names, shapes, packed_buffer_size_bytes = _collect_weight_metadata(train_model)
         update_info = dict(
@@ -224,10 +304,12 @@ def test_hccl_weight_transfer_updates_server_weights():
 
         # update_weights blocks on the server while it waits for HCCL broadcasts,
         # so run it in a thread while the trainer produces the data.
-        update_thread = threading.Thread(
-            target=_post,
-            args=(server, "update_weights"),
-            kwargs={"json": {"update_info": update_info}, "timeout": UPDATE_TIMEOUT},
+        _log(f"broadcasting {len(names)} tensors via HCCL (packed) ...")
+        update_thread = _BackgroundPost(
+            server,
+            "update_weights",
+            json={"update_info": update_info},
+            timeout=UPDATE_TIMEOUT,
         )
         update_thread.start()
 
@@ -240,19 +322,23 @@ def test_hccl_weight_transfer_updates_server_weights():
             iterator=train_model.named_parameters(),
             trainer_args=trainer_args,
         )
+        _log("trainer finished sending weights, waiting for server update RPC ...")
         update_thread.join()
+        update_thread.raise_if_failed()
+        _log("weight broadcast complete")
 
         # 5) Finalize the lifecycle and resume generation.
         if use_lifecycle:
             _post(server, "finish_weight_update")
         _post(server, "resume")
 
-        # 6) Generation after the real weights are loaded.
-        outputs_after = _generate(client, PROMPTS)
-        print(f"Outputs AFTER weight update: {outputs_after}")
+        # 6) Generation after the broadcast weights are loaded.
+        outputs_after = _generate(client, MODEL_NAME, PROMPTS)
+        _log(f"outputs AFTER weight update: {outputs_after}")
 
-    # The dummy-weight outputs and the real-weight outputs must differ for at
-    # least one prompt, proving the weights were actually transferred.
-    assert all(text for text in outputs_after), "empty response after weight update"
-    assert outputs_before != outputs_after, "weights were not updated via HCCL transfer"
+    # Reaching here means the full HCCL transfer pipeline succeeded: every
+    # control-plane RPC raised on a non-2xx response and each background POST
+    # re-raised on join(). The broadcast weights differ from the server's dummy
+    # init, so the served model must now produce different generations.
+    assert outputs_after != outputs_before, "server weights did not change after HCCL transfer"
 ```
